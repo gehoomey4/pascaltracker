@@ -1,0 +1,222 @@
+import { t as createServerFn } from "./ssr.mjs";
+import { t as createServerRpc } from "./createServerRpc-A6pJPYTF.mjs";
+//#region node_modules/.nitro/vite/services/ssr/assets/print-archive-CgJD9pPe.js
+var PASCAL = "https://data.pascal.trade";
+var byId = /* @__PURE__ */ new Map();
+var order = [];
+var dirty = false;
+var names = /* @__PURE__ */ new Map();
+var failed = /* @__PURE__ */ new Set();
+var status = {
+	running: false,
+	complete: false,
+	marketsDone: 0,
+	marketsTotal: 0,
+	loaded: 0,
+	updatedAt: 0,
+	error: null
+};
+var job = null;
+var refreshing = false;
+var lastRefresh = 0;
+function remember(row) {
+	if (byId.get(row.id)) return;
+	byId.set(row.id, row);
+	dirty = true;
+	status.loaded = byId.size;
+}
+function sorted() {
+	if (dirty) {
+		order = [...byId.values()].sort((a, b) => b.ts - a.ts || b.id.localeCompare(a.id));
+		dirty = false;
+	}
+	return order;
+}
+async function fetchJson(url) {
+	let last = "fetch failed";
+	for (let attempt = 0; attempt < 3; attempt += 1) {
+		const res = await fetch(url, { signal: AbortSignal.timeout(2e4) });
+		if (res.status === 429) {
+			last = "rate limited";
+			await new Promise((resolve) => setTimeout(resolve, 1200 * (attempt + 1)));
+			continue;
+		}
+		if (!res.ok) throw new Error(`trades ${res.status}`);
+		return res.json();
+	}
+	throw new Error(last);
+}
+async function loadJobs() {
+	const body = await fetchJson(`${PASCAL}/api/v1/markets`);
+	const jobs = [];
+	names = /* @__PURE__ */ new Map();
+	for (const market of body.data ?? []) {
+		if (!market.symbol) continue;
+		const event = market.display_attributes?.event_description || market.symbol;
+		const outcome = market.display_attributes?.market_description || "";
+		names.set(market.symbol, {
+			event,
+			outcome
+		});
+		const all = market.stats?.all_time;
+		const day = market.stats?.last_24h;
+		if (Number(all?.taker_buy_trade_count ?? 0) + Number(all?.taker_sell_trade_count ?? 0) + Number(day?.taker_buy_trade_count ?? 0) + Number(day?.taker_sell_trade_count ?? 0) > 0) jobs.push({
+			symbol: market.symbol,
+			event,
+			outcome
+		});
+	}
+	return jobs;
+}
+function pushTrades(symbol, event, outcome, items) {
+	for (const trade of items) {
+		const id = String(trade.trade_id ?? "");
+		if (!id) continue;
+		const size = Number(trade.size);
+		const price = Number(trade.price);
+		const ts = Number(trade.trade_ts_ms);
+		const label = names.get(String(trade.symbol || symbol)) ?? {
+			event,
+			outcome
+		};
+		remember({
+			id,
+			symbol: String(trade.symbol || symbol),
+			event: label.event,
+			outcome: label.outcome,
+			takerSide: trade.taker_side === "ASK" ? "ASK" : "BID",
+			price: Number.isFinite(price) ? price : 0,
+			size: Number.isFinite(size) ? size : 0,
+			maker: String(trade.maker ?? ""),
+			taker: String(trade.taker ?? ""),
+			ts: Number.isFinite(ts) ? ts : 0
+		});
+	}
+}
+async function pageSymbol(job, full) {
+	let cursor;
+	const cap = full ? 400 : 1;
+	for (let page = 0; page < cap; page += 1) {
+		const url = new URL(`${PASCAL}/api/v1/trades`);
+		url.searchParams.set("symbols", job.symbol);
+		url.searchParams.set("limit", "100");
+		if (cursor) url.searchParams.set("before_cursor", cursor);
+		const body = await fetchJson(url.toString());
+		const items = body.data?.items ?? [];
+		pushTrades(job.symbol, job.event, job.outcome, items);
+		cursor = body.data?.next_cursor;
+		if (!cursor || !items.length || !full) break;
+	}
+}
+async function pool(jobs, size, full, count) {
+	let index = 0;
+	async function next() {
+		const current = index;
+		index += 1;
+		if (current >= jobs.length) return;
+		const job = jobs[current];
+		try {
+			await pageSymbol(job, full);
+			failed.delete(job.symbol);
+		} catch {
+			failed.add(job.symbol);
+		}
+		if (count) status.marketsDone += 1;
+		await next();
+	}
+	await Promise.all(Array.from({ length: Math.min(size, jobs.length) }, () => next()));
+}
+var knownJobs = [];
+async function backfill() {
+	status.running = true;
+	status.error = null;
+	try {
+		const jobs = await loadJobs();
+		knownJobs = jobs;
+		status.marketsTotal = jobs.length;
+		status.marketsDone = 0;
+		await pool(jobs, 4, true, true);
+		status.complete = failed.size === 0;
+		status.error = failed.size ? "A few markets still need another pass." : null;
+		status.updatedAt = Date.now();
+		lastRefresh = Date.now();
+	} catch (error) {
+		status.error = error instanceof Error ? error.message : "History read failed";
+		job = null;
+	} finally {
+		status.running = false;
+		status.loaded = byId.size;
+	}
+}
+function ensureArchive() {
+	if (!job) job = backfill();
+}
+async function refreshRecent(jobs) {
+	if (refreshing) return;
+	if (Date.now() - lastRefresh < 6e4 && failed.size === 0) return;
+	refreshing = true;
+	try {
+		const retry = jobs.filter((job) => failed.has(job.symbol));
+		if (retry.length) await pool(retry, 3, true, false);
+		const symbols = jobs.map((job) => job.symbol);
+		for (let i = 0; i < symbols.length; i += 12) {
+			const chunk = symbols.slice(i, i + 12);
+			const url = new URL(`${PASCAL}/api/v1/trades/batch`);
+			url.searchParams.set("symbols", chunk.join(","));
+			url.searchParams.set("limit", "50");
+			const body = await fetchJson(url.toString());
+			for (const item of body.data?.items ?? []) {
+				const symbol = item.symbol || item.trades?.[0]?.symbol || "";
+				const label = names.get(symbol) ?? {
+					event: symbol,
+					outcome: ""
+				};
+				pushTrades(symbol, label.event, label.outcome, item.trades ?? []);
+			}
+		}
+		status.complete = failed.size === 0;
+		status.error = failed.size ? "A few markets still need another pass." : null;
+		status.updatedAt = Date.now();
+		status.loaded = byId.size;
+		lastRefresh = Date.now();
+	} catch (error) {
+		status.error = error instanceof Error ? error.message : "Refresh failed";
+	} finally {
+		refreshing = false;
+	}
+}
+var listPrints_createServerFn_handler = createServerRpc({
+	id: "b663822931f43ffc692d63a336cdb49b375be35db0a60bfa0982209c3814f9b6",
+	name: "listPrints",
+	filename: "src/lib/pascal/print-archive.ts"
+}, (opts) => listPrints.__executeServer(opts));
+var listPrints = createServerFn({ method: "GET" }).validator((input) => {
+	return {
+		query: String(input?.query ?? "").trim().slice(0, 80),
+		side: input?.side === "BID" || input?.side === "ASK" ? input.side : "all",
+		offset: Math.max(0, Math.min(1e5, Math.floor(Number(input?.offset) || 0)))
+	};
+}).handler(listPrints_createServerFn_handler, async ({ data }) => {
+	ensureArchive();
+	if (status.complete && knownJobs.length) refreshRecent(knownJobs);
+	const rows = sorted();
+	const q = data.query.toLowerCase();
+	const matched = rows.filter((row) => {
+		if (data.side !== "all" && row.takerSide !== data.side) return false;
+		if (!q) return true;
+		return row.symbol.toLowerCase().includes(q) || row.event.toLowerCase().includes(q) || row.outcome.toLowerCase().includes(q) || row.maker.toLowerCase().includes(q) || row.taker.toLowerCase().includes(q);
+	});
+	return {
+		items: matched.slice(data.offset, data.offset + 40),
+		total: matched.length,
+		loaded: byId.size,
+		complete: status.complete,
+		running: status.running,
+		marketsDone: status.marketsDone,
+		marketsTotal: status.marketsTotal,
+		updatedAt: status.updatedAt,
+		error: status.error
+	};
+});
+//#endregion
+export { listPrints_createServerFn_handler };
