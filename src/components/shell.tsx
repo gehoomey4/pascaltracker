@@ -74,7 +74,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </div>
       <header className="sticky top-0 z-30 border-b border-line bg-bg">
         <div className="mx-auto flex h-14 max-w-6xl items-center gap-3 px-4">
-          <Link to="/" className="flex min-w-0 items-center gap-2.5">
+          <Link to="/" className="brand flex min-w-0 items-center gap-2.5">
             <span className="logo-mark" aria-hidden="true">
               <img src="/logo-closed.png" alt="" width={36} height={36} className="logo-base" />
               <img src="/logo-face.png" alt="" width={36} height={36} className="logo-face" />

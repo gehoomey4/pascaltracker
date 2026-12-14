@@ -146,7 +146,7 @@ html[data-theme="light"] {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .logo-mark:hover .logo-face {
+  .brand:hover .logo-face {
     transform: translateY(-12%) scale(1.5) rotateX(0deg);
     opacity: 1;
   }
