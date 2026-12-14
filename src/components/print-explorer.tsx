@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Search } from "lucide-react";
 import { recentPrints, useDesk } from "@/lib/pascal/desk-store";
 import { formatAge, formatContracts, formatPrice, pascalMarketUrl, shortWallet } from "@/lib/pascal/format";
@@ -8,27 +8,53 @@ import { cn } from "@/lib/cn";
 
 type SideFilter = "all" | "BID" | "ASK";
 
-type Page = {
-  items: PrintRow[];
+type Meta = {
   total: number;
   loaded: number;
   complete: boolean;
   running: boolean;
   marketsDone: number;
   marketsTotal: number;
-  updatedAt: number;
+  hasMore: boolean;
   error: string | null;
 };
 
-export function PrintExplorer() {
-  const revision = useDesk((state) => state.revision);
+function metaOf(page: {
+  total: number;
+  loaded: number;
+  complete: boolean;
+  running: boolean;
+  marketsDone: number;
+  marketsTotal: number;
+  hasMore: boolean;
+  error: string | null;
+}): Meta {
+  return {
+    total: page.total,
+    loaded: page.loaded,
+    complete: page.complete,
+    running: page.running,
+    marketsDone: page.marketsDone,
+    marketsTotal: page.marketsTotal,
+    hasMore: page.hasMore,
+    error: page.error,
+  };
+}
+
+export const PrintExplorer = memo(function PrintExplorer() {
   const markets = useDesk((state) => state.markets);
   const [draft, setDraft] = useState("");
   const [query, setQuery] = useState("");
   const [side, setSide] = useState<SideFilter>("all");
-  const [offset, setOffset] = useState(0);
-  const [page, setPage] = useState<Page | null>(null);
+  const [head, setHead] = useState<PrintRow[]>([]);
+  const [older, setOlder] = useState<PrintRow[]>([]);
+  const [meta, setMeta] = useState<Meta | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [cursor, setCursor] = useState(0);
+  const [liveId, setLiveId] = useState("");
   const [now, setNow] = useState(() => Date.now());
+  const nextOffset = useRef(0);
+  const loadingOlderRef = useRef(false);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQuery(draft.trim()), 250);
@@ -36,25 +62,38 @@ export function PrintExplorer() {
   }, [draft]);
 
   useEffect(() => {
-    setOffset(0);
-  }, [query, side]);
+    const clock = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(clock);
+  }, []);
 
   useEffect(() => {
-    const clock = window.setInterval(() => setNow(Date.now()), 15_000);
+    const clock = window.setInterval(() => {
+      const newest = recentPrints(1)[0];
+      setLiveId(newest?.id ?? "");
+    }, 1_000);
     return () => window.clearInterval(clock);
   }, []);
 
   useEffect(() => {
     let cancel = false;
     let timer = 0;
+    nextOffset.current = 0;
+    setCursor(0);
+    setOlder([]);
+    setHead([]);
     const load = async () => {
       try {
-        const next = await listPrints({ data: { query, side, offset } });
+        const next = await listPrints({ data: { query, side, offset: 0 } });
         if (cancel) return;
-        setPage(next);
-        timer = window.setTimeout(load, next.complete ? 60_000 : 4_000);
+        setHead(next.items);
+        setMeta(metaOf(next));
+        if (nextOffset.current < next.items.length) {
+          nextOffset.current = next.items.length;
+          setCursor(next.items.length);
+        }
+        timer = window.setTimeout(load, next.complete ? 30_000 : 2_000);
       } catch {
-        if (!cancel) timer = window.setTimeout(load, 8_000);
+        if (!cancel) timer = window.setTimeout(load, 6_000);
       }
     };
     void load();
@@ -62,19 +101,54 @@ export function PrintExplorer() {
       cancel = true;
       window.clearTimeout(timer);
     };
-  }, [query, side, offset]);
+  }, [query, side]);
+
+  const loadOlder = async () => {
+    if (loadingOlderRef.current) return;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    try {
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+      const offset = nextOffset.current;
+      const next = await listPrints({ data: { query, side, offset } });
+      setMeta(metaOf(next));
+      if (next.items.length) {
+        setOlder((prev) => {
+          const seen = new Set(prev.map((row) => row.id));
+          const add = next.items.filter((row) => !seen.has(row.id));
+          return add.length ? [...prev, ...add] : prev;
+        });
+        const advanced = offset + next.items.length;
+        nextOffset.current = advanced;
+        setCursor(advanced);
+        return;
+      }
+      if (next.complete) return;
+      await new Promise((resolve) => window.setTimeout(resolve, 700));
+      }
+    } catch {
+      setMeta((current) =>
+        current ? current : { total: 0, loaded: 0, complete: false, running: true, marketsDone: 0, marketsTotal: 0, hasMore: true, error: "Could not load older trades." },
+      );
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlder(false);
+    }
+  };
 
   const bySymbol = useMemo(() => new Map(markets.map((market) => [market.symbol, market])), [markets]);
-  const live = useMemo(() => recentPrints(160), [revision]);
+  const live = useMemo(() => recentPrints(80), [liveId]);
 
   const rows = useMemo(() => {
-    const archived = page?.items ?? [];
-    if (offset !== 0) return archived;
-    const seen = new Set(archived.map((row) => row.id));
+    const seen = new Set<string>();
+    const out: PrintRow[] = [];
+    const push = (row: PrintRow) => {
+      if (seen.has(row.id)) return;
+      seen.add(row.id);
+      out.push(row);
+    };
     const q = query.toLowerCase();
-    const extra: PrintRow[] = [];
     for (const print of live) {
-      if (seen.has(print.id)) continue;
       if (side !== "all" && print.takerSide !== side) continue;
       const market = bySymbol.get(print.symbol);
       const event = market?.event ?? print.symbol;
@@ -89,7 +163,7 @@ export function PrintExplorer() {
       ) {
         continue;
       }
-      extra.push({
+      push({
         id: print.id,
         symbol: print.symbol,
         event,
@@ -102,19 +176,21 @@ export function PrintExplorer() {
         ts: print.ts,
       });
     }
-    return [...extra, ...archived].sort((a, b) => b.ts - a.ts || b.id.localeCompare(a.id)).slice(0, 40);
-  }, [page, live, offset, query, side, bySymbol]);
+    for (const row of head) push(row);
+    for (const row of older) push(row);
+    out.sort((a, b) => b.ts - a.ts || b.id.localeCompare(a.id));
+    return out;
+  }, [live, head, older, query, side, bySymbol]);
 
-  const total = page?.total ?? 0;
-  const from = total === 0 ? 0 : offset + 1;
-  const to = Math.min(offset + rows.length, total || offset + rows.length);
+  const total = meta?.total ?? 0;
+  const shown = rows.length;
 
   return (
     <section className="flex w-full min-w-0 max-w-full flex-col gap-3">
       <div>
         <h2 className="text-base font-medium">Trade history</h2>
         <p className="mt-1 text-sm text-muted">
-          Every public trade on Pascal, from the first print through the latest. The list refreshes every minute.
+          Every public trade on Pascal, from the first print through the latest. New trades appear on their own, and Older loads the history behind them.
         </p>
       </div>
 
@@ -152,16 +228,16 @@ export function PrintExplorer() {
       </div>
 
       <p className="font-mono text-xs text-subtle">
-        {page == null
+        {meta == null
           ? "Reading Pascal's trade history…"
-          : page.complete
+          : meta.complete
             ? query || side !== "all"
-              ? `${total.toLocaleString("en-US")} matches in ${page.loaded.toLocaleString("en-US")} trades · refreshes every minute`
-              : `${page.loaded.toLocaleString("en-US")} trades · refreshes every minute`
-            : page.marketsTotal
-              ? `${page.loaded.toLocaleString("en-US")} trades · reading ${page.marketsDone} of ${page.marketsTotal} markets`
+              ? `${total.toLocaleString("en-US")} matches in ${meta.loaded.toLocaleString("en-US")} trades`
+              : `${meta.loaded.toLocaleString("en-US")} trades`
+            : meta.marketsTotal
+              ? `${meta.loaded.toLocaleString("en-US")} trades · reading ${meta.marketsDone} of ${meta.marketsTotal} markets`
               : "Reading Pascal's trade history…"}
-        {page?.error ? ` · ${page.error}` : ""}
+        {meta?.error ? ` · ${meta.error}` : ""}
       </p>
 
       <ul className="flex flex-col divide-y divide-line rounded-xl border border-line md:hidden">
@@ -205,7 +281,7 @@ export function PrintExplorer() {
           })
         ) : (
           <li className="px-3 py-8 text-sm text-muted">
-            {page == null ? "Loading trades…" : query ? "No trades match that market or wallet." : "No trades yet."}
+            {meta == null ? "Loading trades…" : query ? "No trades match that market or wallet." : "No trades yet."}
           </li>
         )}
       </ul>
@@ -275,7 +351,7 @@ export function PrintExplorer() {
             ) : (
               <tr>
                 <td colSpan={8} className="px-3 py-8 text-sm text-muted">
-                  {page == null ? "Loading trades…" : query ? "No trades match that market or wallet." : "No trades yet."}
+                  {meta == null ? "Loading trades…" : query ? "No trades match that market or wallet." : "No trades yet."}
                 </td>
               </tr>
             )}
@@ -285,30 +361,33 @@ export function PrintExplorer() {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="font-mono text-xs text-subtle">
-          {total ? `${from.toLocaleString("en-US")}–${to.toLocaleString("en-US")} of ${total.toLocaleString("en-US")}` : ""}
+          {shown ? `${shown.toLocaleString("en-US")} shown${total ? ` of ${total.toLocaleString("en-US")}` : ""}` : ""}
         </p>
         <div className="flex gap-2">
           <button
             type="button"
-            disabled={offset === 0}
-            onClick={() => setOffset((value) => Math.max(0, value - 40))}
+            disabled={older.length === 0}
+            onClick={() => {
+              setOlder([]);
+              nextOffset.current = head.length;
+            }}
             className="h-11 rounded-sm border border-line px-3 text-sm text-muted disabled:opacity-40"
           >
-            Newer
+            Newest
           </button>
           <button
             type="button"
-            disabled={!page || offset + 40 >= page.total}
-            onClick={() => setOffset((value) => value + 40)}
+            disabled={meta == null || loadingOlder || rows.length === 0 || (meta.complete && cursor >= meta.total)}
+            onClick={() => void loadOlder()}
             className="h-11 rounded-sm border border-line px-3 text-sm text-muted disabled:opacity-40"
           >
-            Older
+            {loadingOlder ? "Loading…" : "Older"}
           </button>
         </div>
       </div>
     </section>
   );
-}
+});
 
 function WalletLink({ wallet }: { wallet: string }) {
   if (!wallet) return <span className="text-subtle">—</span>;

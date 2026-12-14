@@ -155,6 +155,7 @@ async function pageSymbol(job: MarketJob, full: boolean) {
     pushTrades(job.symbol, job.event, job.outcome, items);
     cursor = body.data?.next_cursor;
     if (!cursor || !items.length || !full) break;
+    await new Promise((resolve) => setTimeout(resolve, 0));
   }
 }
 
@@ -179,15 +180,56 @@ async function pool(jobs: MarketJob[], size: number, full: boolean, count: boole
 
 let knownJobs: MarketJob[] = [];
 
+async function batchSweep(jobs: MarketJob[]): Promise<MarketJob[]> {
+  const deep: MarketJob[] = [];
+  for (let i = 0; i < jobs.length; i += 12) {
+    const chunk = jobs.slice(i, i + 12);
+    const url = new URL(`${PASCAL}/api/v1/trades/batch`);
+    url.searchParams.set("symbols", chunk.map((entry) => entry.symbol).join(","));
+    url.searchParams.set("limit", "50");
+    try {
+      const body = (await fetchJson(url.toString())) as {
+        data?: { items?: { symbol?: string; trades?: Array<Record<string, string>> }[] };
+      };
+      const seen = new Set<string>();
+      for (const item of body.data?.items ?? []) {
+        const symbol = item.symbol || item.trades?.[0]?.symbol || "";
+        const job = chunk.find((entry) => entry.symbol === symbol);
+        if (!job) continue;
+        const trades = item.trades ?? [];
+        seen.add(symbol);
+        pushTrades(job.symbol, job.event, job.outcome, trades);
+        if (trades.length >= 50) deep.push(job);
+        failed.delete(symbol);
+      }
+      for (const job of chunk) {
+        if (!seen.has(job.symbol)) deep.push(job);
+      }
+    } catch {
+      for (const job of chunk) {
+        failed.add(job.symbol);
+        deep.push(job);
+      }
+    }
+    status.marketsDone = Math.min(jobs.length, i + chunk.length);
+    status.loaded = byId.size;
+    status.updatedAt = Date.now();
+  }
+  return deep;
+}
+
 async function backfill() {
   status.running = true;
+  status.complete = false;
   status.error = null;
   try {
     const jobs = await loadJobs();
     knownJobs = jobs;
     status.marketsTotal = jobs.length;
     status.marketsDone = 0;
-    await pool(jobs, 4, true, true);
+    const deep = await batchSweep(jobs);
+    status.marketsDone = Math.max(0, jobs.length - deep.length);
+    if (deep.length) await pool(deep, 3, true, true);
     status.complete = failed.size === 0;
     status.error = failed.size ? "A few markets still need another pass." : null;
     status.updatedAt = Date.now();
@@ -251,20 +293,26 @@ export const listPrints = createServerFn({ method: "GET" })
     if (status.complete && knownJobs.length) void refreshRecent(knownJobs);
     const rows = sorted();
     const q = data.query.toLowerCase();
-    const matched = rows.filter((row) => {
-      if (data.side !== "all" && row.takerSide !== data.side) return false;
-      if (!q) return true;
-      return (
-        row.symbol.toLowerCase().includes(q) ||
-        row.event.toLowerCase().includes(q) ||
-        row.outcome.toLowerCase().includes(q) ||
-        row.maker.toLowerCase().includes(q) ||
-        row.taker.toLowerCase().includes(q)
-      );
-    });
+    const matched =
+      !q && data.side === "all"
+        ? rows
+        : rows.filter((row) => {
+            if (data.side !== "all" && row.takerSide !== data.side) return false;
+            if (!q) return true;
+            return (
+              row.symbol.toLowerCase().includes(q) ||
+              row.event.toLowerCase().includes(q) ||
+              row.outcome.toLowerCase().includes(q) ||
+              row.maker.toLowerCase().includes(q) ||
+              row.taker.toLowerCase().includes(q)
+            );
+          });
+    const items = matched.slice(data.offset, data.offset + 40);
+    const hasMore = data.offset + items.length < matched.length || status.running || !status.complete;
     return {
-      items: matched.slice(data.offset, data.offset + 40),
+      items,
       total: matched.length,
+      hasMore,
       loaded: byId.size,
       complete: status.complete,
       running: status.running,
