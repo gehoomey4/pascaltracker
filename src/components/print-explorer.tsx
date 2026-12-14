@@ -3,7 +3,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Search } from "lucide-react";
 import { recentPrints, useDesk } from "@/lib/pascal/desk-store";
 import { formatAge, formatContracts, formatPrice, pascalMarketUrl, shortWallet } from "@/lib/pascal/format";
-import { listPrints, type PrintRow } from "@/lib/pascal/print-archive";
+import { loadPrintPage, type PrintRow } from "@/lib/pascal/print-archive";
 import { cn } from "@/lib/cn";
 
 type SideFilter = "all" | "BID" | "ASK";
@@ -83,7 +83,7 @@ export const PrintExplorer = memo(function PrintExplorer() {
     setHead([]);
     const load = async () => {
       try {
-        const next = await listPrints({ data: { query, side, offset: 0 } });
+        const next = loadPrintPage({ query, side, offset: 0 });
         if (cancel) return;
         setHead(next.items);
         setMeta(metaOf(next));
@@ -110,7 +110,7 @@ export const PrintExplorer = memo(function PrintExplorer() {
     try {
       for (let attempt = 0; attempt < 8; attempt += 1) {
       const offset = nextOffset.current;
-      const next = await listPrints({ data: { query, side, offset } });
+      const next = loadPrintPage({ query, side, offset });
       setMeta(metaOf(next));
       if (next.items.length) {
         setOlder((prev) => {

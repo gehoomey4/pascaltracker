@@ -1,5 +1,3 @@
-import { createServerFn } from "@tanstack/react-start";
-
 const PASCAL = "https://data.pascal.trade";
 
 export type PrintRow = {
@@ -244,6 +242,7 @@ async function backfill() {
 }
 
 function ensureArchive() {
+  if (typeof window === "undefined") return;
   if (!job) job = backfill();
 }
 
@@ -281,44 +280,53 @@ async function refreshRecent(jobs: MarketJob[]) {
   }
 }
 
-export const listPrints = createServerFn({ method: "GET" })
-  .validator((input: { query?: string; side?: string; offset?: number }) => {
-    const query = String(input?.query ?? "").trim().slice(0, 80);
-    const side = input?.side === "BID" || input?.side === "ASK" ? input.side : "all";
-    const offset = Math.max(0, Math.min(100_000, Math.floor(Number(input?.offset) || 0)));
-    return { query, side, offset };
-  })
-  .handler(async ({ data }) => {
-    ensureArchive();
-    if (status.complete && knownJobs.length) void refreshRecent(knownJobs);
-    const rows = sorted();
-    const q = data.query.toLowerCase();
-    const matched =
-      !q && data.side === "all"
-        ? rows
-        : rows.filter((row) => {
-            if (data.side !== "all" && row.takerSide !== data.side) return false;
-            if (!q) return true;
-            return (
-              row.symbol.toLowerCase().includes(q) ||
-              row.event.toLowerCase().includes(q) ||
-              row.outcome.toLowerCase().includes(q) ||
-              row.maker.toLowerCase().includes(q) ||
-              row.taker.toLowerCase().includes(q)
-            );
-          });
-    const items = matched.slice(data.offset, data.offset + 40);
-    const hasMore = data.offset + items.length < matched.length || status.running || !status.complete;
-    return {
-      items,
-      total: matched.length,
-      hasMore,
-      loaded: byId.size,
-      complete: status.complete,
-      running: status.running,
-      marketsDone: status.marketsDone,
-      marketsTotal: status.marketsTotal,
-      updatedAt: status.updatedAt,
-      error: status.error,
-    };
-  });
+export type PrintPage = {
+  items: PrintRow[];
+  total: number;
+  hasMore: boolean;
+  loaded: number;
+  complete: boolean;
+  running: boolean;
+  marketsDone: number;
+  marketsTotal: number;
+  updatedAt: number;
+  error: string | null;
+};
+
+export function loadPrintPage(input?: { query?: string; side?: string; offset?: number }): PrintPage {
+  const query = String(input?.query ?? "").trim().slice(0, 80);
+  const side = input?.side === "BID" || input?.side === "ASK" ? input.side : "all";
+  const offset = Math.max(0, Math.min(100_000, Math.floor(Number(input?.offset) || 0)));
+  ensureArchive();
+  if (typeof window !== "undefined" && status.complete && knownJobs.length) void refreshRecent(knownJobs);
+  const rows = sorted();
+  const q = query.toLowerCase();
+  const matched =
+    !q && side === "all"
+      ? rows
+      : rows.filter((row) => {
+          if (side !== "all" && row.takerSide !== side) return false;
+          if (!q) return true;
+          return (
+            row.symbol.toLowerCase().includes(q) ||
+            row.event.toLowerCase().includes(q) ||
+            row.outcome.toLowerCase().includes(q) ||
+            row.maker.toLowerCase().includes(q) ||
+            row.taker.toLowerCase().includes(q)
+          );
+        });
+  const items = matched.slice(offset, offset + 40);
+  const hasMore = offset + items.length < matched.length || status.running || !status.complete;
+  return {
+    items,
+    total: matched.length,
+    hasMore,
+    loaded: byId.size,
+    complete: status.complete,
+    running: status.running,
+    marketsDone: status.marketsDone,
+    marketsTotal: status.marketsTotal,
+    updatedAt: status.updatedAt,
+    error: status.error,
+  };
+}
